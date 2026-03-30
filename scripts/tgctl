@@ -1,0 +1,711 @@
+#!/usr/bin/env python3
+"""
+tgctl - Telegram CLI powered by Telethon.
+A user-account-level Telegram management tool.
+"""
+
+import asyncio
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+# Session directory
+TGCTL_DIR = Path.home() / ".tgctl-telethon"
+
+
+def get_session_path(profile: str) -> Path:
+    """Get session file path for a profile."""
+    profile_dir = TGCTL_DIR / profile
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    return profile_dir / "session"
+
+
+def get_client(profile: str):
+    """Create a TelegramClient for the given profile."""
+    from telethon import TelegramClient
+
+    api_id = os.environ.get("TELEGRAM_API_ID")
+    api_hash = os.environ.get("TELEGRAM_API_HASH")
+    if not api_id or not api_hash:
+        print("error: TELEGRAM_API_ID and TELEGRAM_API_HASH are required", file=sys.stderr)
+        sys.exit(1)
+
+    session_path = get_session_path(profile)
+    return TelegramClient(str(session_path), int(api_id), api_hash)
+
+
+def parse_chat_id(chat_str: str):
+    """Parse chat identifier: @username, phone, or numeric ID."""
+    if chat_str.startswith("@"):
+        return chat_str
+    try:
+        return int(chat_str)
+    except ValueError:
+        return chat_str
+
+
+# ─── Commands ────────────────────────────────────────────────────────
+
+
+async def cmd_login(client, args):
+    """Interactive login flow."""
+    from telethon.errors import SessionPasswordNeededError
+
+    phone = input("Phone number: ").strip()
+    await client.send_code_request(phone)
+    code = input("Auth code (digits only, no spaces): ").strip()
+
+    try:
+        await client.sign_in(phone, code)
+    except SessionPasswordNeededError:
+        password = input("2FA Password: ").strip()
+        await client.sign_in(password=password)
+
+    me = await client.get_me()
+    print(f"Logged in successfully as {me.first_name} (@{me.username}, ID: {me.id})")
+
+
+async def cmd_logout(client, args):
+    """Logout and remove session."""
+    await client.log_out()
+    print("Logged out successfully.")
+
+
+async def cmd_me(client, args):
+    """Show current user info."""
+    me = await client.get_me()
+    phone = me.phone or "N/A"
+    username = f"@{me.username}" if me.username else "N/A"
+    name = " ".join(filter(None, [me.first_name, me.last_name]))
+    print(f"ID: {me.id}")
+    print(f"Name: {name}")
+    print(f"Phone: {phone}")
+    print(f"Username: {username}")
+
+
+async def cmd_send(client, args):
+    """Send a message."""
+    chat = parse_chat_id(args.chat)
+    msg = await client.send_message(chat, args.message)
+    print(f"Sent message ID: {msg.id}")
+
+
+async def cmd_sendfile(client, args):
+    """Send a file."""
+    chat = parse_chat_id(args.chat)
+    msg = await client.send_file(chat, args.file, caption=args.caption or "")
+    print(f"Sent file, message ID: {msg.id}")
+
+
+async def cmd_edit(client, args):
+    """Edit a message."""
+    chat = parse_chat_id(args.chat)
+    await client.edit_message(chat, int(args.msg_id), args.text)
+    print(f"Edited message {args.msg_id}")
+
+
+async def cmd_delete(client, args):
+    """Delete a message."""
+    chat = parse_chat_id(args.chat)
+    await client.delete_messages(chat, [int(args.msg_id)])
+    print(f"Deleted message {args.msg_id}")
+
+
+async def cmd_forward(client, args):
+    """Forward a message."""
+    from_chat = parse_chat_id(args.from_chat)
+    to_chat = parse_chat_id(args.to_chat)
+    await client.forward_messages(to_chat, int(args.msg_id), from_chat)
+    print(f"Forwarded message {args.msg_id}")
+
+
+async def cmd_pin(client, args):
+    """Pin a message."""
+    chat = parse_chat_id(args.chat)
+    await client.pin_message(chat, int(args.msg_id))
+    print(f"Pinned message {args.msg_id}")
+
+
+async def cmd_unpin(client, args):
+    """Unpin a message or all messages."""
+    chat = parse_chat_id(args.chat)
+    if args.msg_id:
+        await client.unpin_message(chat, int(args.msg_id))
+        print(f"Unpinned message {args.msg_id}")
+    else:
+        await client.unpin_message(chat)
+        print("Unpinned all messages")
+
+
+async def cmd_chats(client, args):
+    """List chats."""
+    from telethon.tl.types import User, Chat, Channel
+    limit = int(args.limit) if args.limit else 20
+    dialogs = await client.get_dialogs(limit=limit)
+    for d in dialogs:
+        entity = d.entity
+        chat_type = "user"
+        if isinstance(entity, Channel):
+            chat_type = "channel" if entity.broadcast else "supergroup"
+        elif isinstance(entity, Chat):
+            chat_type = "group"
+
+        unread = d.unread_count
+        name = d.name or "Unknown"
+        chat_id = d.entity.id
+        # Negative IDs for groups/channels
+        if chat_type in ("group", "supergroup", "channel"):
+            chat_id = -chat_id
+        print(f"{chat_id}\t{chat_type}\t[{unread}]\t{name}")
+
+
+async def cmd_history(client, args):
+    """Get chat history."""
+    chat = parse_chat_id(args.chat)
+    limit = int(args.limit) if args.limit else 20
+    messages = await client.get_messages(chat, limit=limit)
+    for msg in reversed(messages):
+        sender = msg.sender_id or "?"
+        date = msg.date.strftime("%Y-%m-%d %H:%M") if msg.date else "?"
+        text = (msg.text or "[media]")[:200]
+        print(f"[{msg.id}] {date} <{sender}> {text}")
+
+
+async def cmd_search(client, args):
+    """Search chats and users globally."""
+    from telethon.tl.functions.contacts import SearchRequest
+    result = await client(SearchRequest(q=args.query, limit=20))
+    for user in result.users:
+        username = f"@{user.username}" if user.username else ""
+        name = " ".join(filter(None, [user.first_name, user.last_name]))
+        print(f"user\t{user.id}\t{name}\t{username}")
+    for chat in result.chats:
+        title = getattr(chat, "title", "?")
+        print(f"chat\t{chat.id}\t{title}")
+
+
+async def cmd_search_msg(client, args):
+    """Search messages in a specific chat."""
+    chat = parse_chat_id(args.chat)
+    limit = int(args.limit) if args.limit else 20
+    messages = await client.get_messages(chat, limit=limit, search=args.query)
+    for msg in reversed(messages):
+        sender = msg.sender_id or "?"
+        date = msg.date.strftime("%Y-%m-%d %H:%M") if msg.date else "?"
+        text = (msg.text or "[media]")[:200]
+        print(f"[{msg.id}] {date} <{sender}> {text}")
+
+
+async def cmd_contacts(client, args):
+    """List contacts."""
+    from telethon.tl.functions.contacts import GetContactsRequest
+    result = await client(GetContactsRequest(hash=0))
+    for user in result.users:
+        username = f"@{user.username}" if user.username else ""
+        name = " ".join(filter(None, [user.first_name, user.last_name]))
+        phone = user.phone or ""
+        print(f"{user.id}\t{name}\t{username}\t{phone}")
+
+
+async def cmd_members(client, args):
+    """List group/channel members."""
+    chat = parse_chat_id(args.chat)
+    limit = int(args.limit) if args.limit else 50
+    participants = await client.get_participants(chat, limit=limit)
+    for p in participants:
+        username = f"@{p.username}" if p.username else ""
+        name = " ".join(filter(None, [p.first_name, p.last_name]))
+        print(f"{p.id}\t{name}\t{username}")
+
+
+async def cmd_chatinfo(client, args):
+    """Get detailed chat/user info."""
+    chat = parse_chat_id(args.chat)
+    entity = await client.get_entity(chat)
+    # Print available attributes
+    attrs = {}
+    for attr in ["id", "title", "first_name", "last_name", "username", "phone",
+                  "participants_count", "about", "broadcast", "megagroup"]:
+        val = getattr(entity, attr, None)
+        if val is not None:
+            attrs[attr] = val
+    for k, v in attrs.items():
+        print(f"{k}: {v}")
+
+
+async def cmd_resolve(client, args):
+    """Resolve username to entity."""
+    entity = await client.get_entity(args.username)
+    name = getattr(entity, "title", None) or " ".join(
+        filter(None, [getattr(entity, "first_name", ""), getattr(entity, "last_name", "")])
+    )
+    print(f"ID: {entity.id}")
+    print(f"Name: {name}")
+    if hasattr(entity, "username") and entity.username:
+        print(f"Username: @{entity.username}")
+
+
+async def cmd_resolvephone(client, args):
+    """Resolve phone number to user."""
+    from telethon.tl.functions.contacts import ResolvePhoneRequest
+    result = await client(ResolvePhoneRequest(phone=args.phone))
+    for user in result.users:
+        username = f"@{user.username}" if user.username else ""
+        name = " ".join(filter(None, [user.first_name, user.last_name]))
+        print(f"ID: {user.id}")
+        print(f"Name: {name}")
+        print(f"Username: {username}")
+
+
+async def cmd_download(client, args):
+    """Download media from a message."""
+    chat = parse_chat_id(args.chat)
+    messages = await client.get_messages(chat, ids=int(args.msg_id))
+    if not messages:
+        print("Message not found", file=sys.stderr)
+        sys.exit(1)
+    msg = messages
+    if not msg.media:
+        print("No media in this message", file=sys.stderr)
+        sys.exit(1)
+    path = await msg.download_media(file=args.output or ".")
+    print(f"Downloaded: {path}")
+
+
+async def cmd_read(client, args):
+    """Mark chat as read."""
+    chat = parse_chat_id(args.chat)
+    await client.send_read_acknowledge(chat)
+    print(f"Marked {args.chat} as read")
+
+
+async def cmd_typing(client, args):
+    """Send typing status."""
+    from telethon.tl.functions.messages import SetTypingRequest
+    from telethon.tl.types import SendMessageTypingAction
+    chat = parse_chat_id(args.chat)
+    await client(SetTypingRequest(peer=chat, action=SendMessageTypingAction()))
+    print("Typing status sent")
+
+
+async def cmd_block(client, args):
+    """Block a user."""
+    from telethon.tl.functions.contacts import BlockRequest
+    user = parse_chat_id(args.user)
+    entity = await client.get_input_entity(user)
+    await client(BlockRequest(id=entity))
+    print(f"Blocked {args.user}")
+
+
+async def cmd_unblock(client, args):
+    """Unblock a user."""
+    from telethon.tl.functions.contacts import UnblockRequest
+    user = parse_chat_id(args.user)
+    entity = await client.get_input_entity(user)
+    await client(UnblockRequest(id=entity))
+    print(f"Unblocked {args.user}")
+
+
+async def cmd_join(client, args):
+    """Join a group/channel."""
+    from telethon.tl.functions.channels import JoinChannelRequest
+    from telethon.tl.functions.messages import ImportChatInviteRequest
+    link = args.link
+    if "joinchat/" in link or "+/" in link or link.startswith("+"):
+        # Invite link
+        hash_part = link.split("/")[-1].lstrip("+")
+        await client(ImportChatInviteRequest(hash_part))
+    else:
+        entity = await client.get_entity(link)
+        await client(JoinChannelRequest(entity))
+    print(f"Joined {link}")
+
+
+async def cmd_leave(client, args):
+    """Leave a group/channel."""
+    from telethon.tl.functions.channels import LeaveChannelRequest
+    chat = parse_chat_id(args.chat)
+    entity = await client.get_input_entity(chat)
+    await client(LeaveChannelRequest(entity))
+    print(f"Left {args.chat}")
+
+
+async def cmd_kick(client, args):
+    """Kick user from group/channel."""
+    from telethon.tl.functions.channels import EditBannedRequest
+    from telethon.tl.types import ChatBannedRights
+    chat = parse_chat_id(args.chat)
+    user = parse_chat_id(args.user)
+    rights = ChatBannedRights(until_date=0, view_messages=True)
+    await client(EditBannedRequest(channel=chat, participant=user, banned_rights=rights))
+    print(f"Kicked {args.user} from {args.chat}")
+
+
+async def cmd_invite(client, args):
+    """Invite user to group/channel."""
+    from telethon.tl.functions.channels import InviteToChannelRequest
+    chat = parse_chat_id(args.chat)
+    user = parse_chat_id(args.user)
+    user_entity = await client.get_input_entity(user)
+    await client(InviteToChannelRequest(channel=chat, users=[user_entity]))
+    print(f"Invited {args.user} to {args.chat}")
+
+
+async def cmd_creategroup(client, args):
+    """Create a new group."""
+    from telethon.tl.functions.messages import CreateChatRequest
+    users = [parse_chat_id(u) for u in args.users]
+    user_entities = [await client.get_input_entity(u) for u in users]
+    result = await client(CreateChatRequest(title=args.title, users=user_entities))
+    chat = result.chats[0]
+    print(f"Created group: {chat.title} (ID: {chat.id})")
+
+
+async def cmd_createchannel(client, args):
+    """Create a new channel."""
+    from telethon.tl.functions.channels import CreateChannelRequest
+    result = await client(CreateChannelRequest(
+        title=args.title,
+        about=args.about or "",
+        broadcast=True
+    ))
+    channel = result.chats[0]
+    print(f"Created channel: {channel.title} (ID: {channel.id})")
+
+
+async def cmd_editadmin(client, args):
+    """Set or remove admin."""
+    from telethon.tl.functions.channels import EditAdminRequest
+    from telethon.tl.types import ChatAdminRights
+    chat = parse_chat_id(args.chat)
+    user = parse_chat_id(args.user)
+    if args.remove:
+        rights = ChatAdminRights()
+    else:
+        rights = ChatAdminRights(
+            change_info=True, delete_messages=True,
+            ban_users=True, invite_users=True,
+            pin_messages=True, manage_call=True,
+        )
+    await client(EditAdminRequest(channel=chat, user_id=user, admin_rights=rights, rank="admin"))
+    action = "Removed admin" if args.remove else "Set admin"
+    print(f"{action}: {args.user} in {args.chat}")
+
+
+async def cmd_updateprofile(client, args):
+    """Update user profile."""
+    from telethon.tl.functions.account import UpdateProfileRequest
+    kwargs = {}
+    if args.first is not None:
+        kwargs["first_name"] = args.first
+    if args.last is not None:
+        kwargs["last_name"] = args.last
+    if args.about is not None:
+        kwargs["about"] = args.about
+    if not kwargs:
+        print("Nothing to update. Use --first, --last, or --about", file=sys.stderr)
+        sys.exit(1)
+    await client(UpdateProfileRequest(**kwargs))
+    print("Profile updated")
+
+
+async def cmd_setstatus(client, args):
+    """Set online/offline status."""
+    from telethon.tl.functions.account import UpdateStatusRequest
+    offline = args.status.lower() == "offline"
+    await client(UpdateStatusRequest(offline=offline))
+    print(f"Status set to {'offline' if offline else 'online'}")
+
+
+async def cmd_listen(client, args):
+    """Listen for incoming messages."""
+    from telethon import events
+
+    @client.on(events.NewMessage(chats=parse_chat_id(args.chat) if args.chat else None,
+                                  from_users=parse_chat_id(args.user) if args.user else None))
+    async def handler(event):
+        sender = await event.get_sender()
+        sender_name = getattr(sender, "first_name", "") or ""
+        sender_id = event.sender_id or "?"
+        chat_id = event.chat_id or "?"
+        text = event.raw_text[:500]
+        date = event.date.strftime("%Y-%m-%d %H:%M:%S") if event.date else "?"
+        print(f"[{date}] chat:{chat_id} <{sender_id}|{sender_name}> {text}", flush=True)
+
+    print("Listening for messages... (Ctrl+C to stop)", flush=True)
+    await client.run_until_disconnected()
+
+
+async def cmd_startbot(client, args):
+    """Start a bot in a chat."""
+    chat = parse_chat_id(args.chat)
+    bot = parse_chat_id(args.bot)
+    from telethon.tl.functions.messages import StartBotRequest
+    await client(StartBotRequest(bot=bot, peer=chat, start_param=args.param or ""))
+    print(f"Started bot {args.bot} in {args.chat}")
+
+
+async def cmd_callback(client, args):
+    """Click an inline button."""
+    chat = parse_chat_id(args.chat)
+    msg_id = int(args.msg_id)
+    from telethon.tl.functions.messages import GetBotCallbackAnswerRequest
+    result = await client(GetBotCallbackAnswerRequest(
+        peer=chat, msg_id=msg_id, data=args.data.encode()
+    ))
+    if result.message:
+        print(f"Response: {result.message}")
+    else:
+        print("Callback sent")
+
+
+# ─── Main ────────────────────────────────────────────────────────────
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="tgctl", description="Telegram CLI (Telethon)")
+    parser.add_argument("--profile", default="default", help="Session profile name")
+    sub = parser.add_subparsers(dest="command")
+
+    # login
+    sub.add_parser("login", help="Login interactively")
+
+    # logout
+    sub.add_parser("logout", help="Logout")
+
+    # me
+    sub.add_parser("me", help="Show current user info")
+
+    # send
+    p = sub.add_parser("send", help="Send message")
+    p.add_argument("chat", help="Chat ID or @username")
+    p.add_argument("message", help="Message text")
+
+    # sendfile
+    p = sub.add_parser("sendfile", help="Send file")
+    p.add_argument("chat", help="Chat ID or @username")
+    p.add_argument("file", help="File path")
+    p.add_argument("--caption", help="Caption")
+
+    # edit
+    p = sub.add_parser("edit", help="Edit message")
+    p.add_argument("chat")
+    p.add_argument("msg_id")
+    p.add_argument("text")
+
+    # delete
+    p = sub.add_parser("delete", help="Delete message")
+    p.add_argument("chat")
+    p.add_argument("msg_id")
+
+    # forward
+    p = sub.add_parser("forward", help="Forward message")
+    p.add_argument("from_chat")
+    p.add_argument("to_chat")
+    p.add_argument("msg_id")
+
+    # pin / unpin
+    p = sub.add_parser("pin", help="Pin message")
+    p.add_argument("chat")
+    p.add_argument("msg_id")
+
+    p = sub.add_parser("unpin", help="Unpin message")
+    p.add_argument("chat")
+    p.add_argument("msg_id", nargs="?")
+
+    # chats
+    p = sub.add_parser("chats", help="List chats")
+    p.add_argument("limit", nargs="?", default="20")
+
+    # history
+    p = sub.add_parser("history", help="Chat history")
+    p.add_argument("chat")
+    p.add_argument("limit", nargs="?", default="20")
+
+    # search
+    p = sub.add_parser("search", help="Search chats/users")
+    p.add_argument("query")
+
+    # search-msg
+    p = sub.add_parser("search-msg", help="Search messages in chat")
+    p.add_argument("chat")
+    p.add_argument("query")
+    p.add_argument("--limit", default="20")
+
+    # contacts
+    sub.add_parser("contacts", help="List contacts")
+
+    # members
+    p = sub.add_parser("members", help="List members")
+    p.add_argument("chat")
+    p.add_argument("limit", nargs="?", default="50")
+
+    # chatinfo
+    p = sub.add_parser("chatinfo", help="Chat/user info")
+    p.add_argument("chat")
+
+    # resolve
+    p = sub.add_parser("resolve", help="Resolve username")
+    p.add_argument("username")
+
+    # resolvephone
+    p = sub.add_parser("resolvephone", help="Resolve phone")
+    p.add_argument("phone")
+
+    # download
+    p = sub.add_parser("download", help="Download media")
+    p.add_argument("chat")
+    p.add_argument("msg_id")
+    p.add_argument("--output", "-o", help="Output path")
+
+    # read
+    p = sub.add_parser("read", help="Mark as read")
+    p.add_argument("chat")
+
+    # typing
+    p = sub.add_parser("typing", help="Send typing status")
+    p.add_argument("chat")
+
+    # block / unblock
+    p = sub.add_parser("block", help="Block user")
+    p.add_argument("user")
+
+    p = sub.add_parser("unblock", help="Unblock user")
+    p.add_argument("user")
+
+    # join / leave
+    p = sub.add_parser("join", help="Join group/channel")
+    p.add_argument("link")
+
+    p = sub.add_parser("leave", help="Leave group/channel")
+    p.add_argument("chat")
+
+    # kick / invite
+    p = sub.add_parser("kick", help="Kick user")
+    p.add_argument("chat")
+    p.add_argument("user")
+
+    p = sub.add_parser("invite", help="Invite user")
+    p.add_argument("chat")
+    p.add_argument("user")
+
+    # creategroup
+    p = sub.add_parser("creategroup", help="Create group")
+    p.add_argument("title")
+    p.add_argument("users", nargs="+")
+
+    # createchannel
+    p = sub.add_parser("createchannel", help="Create channel")
+    p.add_argument("title")
+    p.add_argument("about", nargs="?", default="")
+
+    # editadmin
+    p = sub.add_parser("editadmin", help="Set/remove admin")
+    p.add_argument("chat")
+    p.add_argument("user")
+    p.add_argument("--remove", action="store_true")
+
+    # updateprofile
+    p = sub.add_parser("updateprofile", help="Update profile")
+    p.add_argument("--first")
+    p.add_argument("--last")
+    p.add_argument("--about")
+
+    # setstatus
+    p = sub.add_parser("setstatus", help="Set status")
+    p.add_argument("status", choices=["online", "offline"])
+
+    # listen
+    p = sub.add_parser("listen", help="Listen for messages")
+    p.add_argument("--user", help="Filter by user ID")
+    p.add_argument("--chat", help="Filter by chat ID")
+
+    # startbot
+    p = sub.add_parser("startbot", help="Start bot")
+    p.add_argument("chat")
+    p.add_argument("bot")
+    p.add_argument("param", nargs="?")
+
+    # callback
+    p = sub.add_parser("callback", help="Click inline button")
+    p.add_argument("chat")
+    p.add_argument("msg_id")
+    p.add_argument("data")
+
+    return parser
+
+
+COMMAND_MAP = {
+    "login": cmd_login,
+    "logout": cmd_logout,
+    "me": cmd_me,
+    "send": cmd_send,
+    "sendfile": cmd_sendfile,
+    "edit": cmd_edit,
+    "delete": cmd_delete,
+    "forward": cmd_forward,
+    "pin": cmd_pin,
+    "unpin": cmd_unpin,
+    "chats": cmd_chats,
+    "history": cmd_history,
+    "search": cmd_search,
+    "search-msg": cmd_search_msg,
+    "contacts": cmd_contacts,
+    "members": cmd_members,
+    "chatinfo": cmd_chatinfo,
+    "resolve": cmd_resolve,
+    "resolvephone": cmd_resolvephone,
+    "download": cmd_download,
+    "read": cmd_read,
+    "typing": cmd_typing,
+    "block": cmd_block,
+    "unblock": cmd_unblock,
+    "join": cmd_join,
+    "leave": cmd_leave,
+    "kick": cmd_kick,
+    "invite": cmd_invite,
+    "creategroup": cmd_creategroup,
+    "createchannel": cmd_createchannel,
+    "editadmin": cmd_editadmin,
+    "updateprofile": cmd_updateprofile,
+    "setstatus": cmd_setstatus,
+    "listen": cmd_listen,
+    "startbot": cmd_startbot,
+    "callback": cmd_callback,
+}
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+
+    if not args.command:
+        parser.print_help()
+        sys.exit(1)
+
+    handler = COMMAND_MAP.get(args.command)
+    if not handler:
+        print(f"Unknown command: {args.command}", file=sys.stderr)
+        sys.exit(1)
+
+    client = get_client(args.profile)
+
+    async def run():
+        await client.connect()
+        if args.command == "login":
+            await handler(client, args)
+        else:
+            if not await client.is_user_authorized():
+                print("error: not logged in, run 'tgctl-telethon login' first", file=sys.stderr)
+                await client.disconnect()
+                sys.exit(1)
+            await handler(client, args)
+        await client.disconnect()
+
+    asyncio.run(run())
+
+
+if __name__ == "__main__":
+    main()
